@@ -92,7 +92,7 @@ impl Client {
         locale: Option<&str>,
     ) -> Client {
         let (server_side, client_side) = Connection::memory();
-        let server = std::thread::spawn(move || crate::serve(server_side));
+        let server = std::thread::spawn(move || crate::serve(server_side, None, Default::default()));
         let mut client = Client {
             connection: client_side,
             server: Some(server),

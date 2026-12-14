@@ -18,7 +18,9 @@ mod proto;
 mod task_pool;
 #[cfg(test)]
 mod tests;
+mod transport;
 
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
 use lsp_server::Connection;
@@ -37,6 +39,8 @@ java-analyzer - Java 语言服务器
 
 用法:
   java-analyzer [lsp]                 在标准输入输出上运行语言服务器
+  java-analyzer --shared              多窗口共享模式：第一个进程当后台分析进程，其余进程把
+                                      标准输入输出原样转发给它
   java-analyzer dap                   在标准输入输出上运行调试适配器（Debug Adapter Protocol）
   java-analyzer parse <路径>          解析文件或目录，报告语法错误
   java-analyzer analysis-stats <路径>... 导入并分析整个工程（多个路径按多根工作区合并），输出统计
@@ -56,6 +60,8 @@ java-analyzer - a Java language server
 
 Usage:
   java-analyzer [lsp]                 run the language server over stdio
+  java-analyzer --shared              share one analysis process between windows: the first
+                                      process runs as the background server, the rest forward stdin/stdout to it
   java-analyzer dap                   run the debug adapter (Debug Adapter Protocol) over stdio
   java-analyzer parse <path>          parse a file or directory and report syntax errors
   java-analyzer analysis-stats <path>... import and analyze a whole project (several paths form a multi-root workspace), print statistics
@@ -169,6 +175,7 @@ fn main() {
     base_db::set_lang(lang_from_env(fallback));
     let result = match args.first().map(String::as_str) {
         None | Some("lsp") => run_server(),
+        Some("--shared") => run_shared(),
         Some("dap") => dap::run_stdio(),
         Some("--version") | Some("-V") => {
             println!("java-analyzer {}", env!("CARGO_PKG_VERSION"));
@@ -213,7 +220,7 @@ fn main() {
 
 /// 工作区的根目录。多根工作区的每个文件夹各自作为一个根导入。
 #[allow(deprecated)] // `root_uri` 已被 `workspace_folders` 取代，但旧客户端只发前者
-fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
+pub(crate) fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = params
         .workspace_folders
         .iter()
@@ -235,7 +242,7 @@ fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
     roots
 }
 
-fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
+pub(crate) fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
     let legend = lsp::SemanticTokensLegend {
         token_types: proto::TOKEN_TYPES
             .iter()
@@ -418,13 +425,58 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
 
 fn run_server() -> anyhow::Result<()> {
     let (connection, io_threads) = Connection::stdio();
-    serve(connection)?;
+    serve(connection, None, Default::default())?;
     io_threads.join()?;
     Ok(())
 }
 
-/// 在一条已建立的连接上完成握手并运行主循环，直到客户端发来 `exit`。
-fn serve(connection: Connection) -> anyhow::Result<()> {
+/// `--shared`：多个窗口共用一个分析进程。
+///
+/// 第一个启动的进程当 daemon，在自己的 stdio 上服务第 0 个客户端，同时在 Unix socket 上接收
+/// 其余窗口；后面的进程连上 socket，把自己 stdin/stdout 上的字节原样转发过去。
+fn run_shared() -> anyhow::Result<()> {
+    let path = transport::socket_path();
+    // 已经有 daemon 在跑：把 stdin/stdout 原样转发过去
+    if let Ok(stream) = UnixStream::connect(&path) {
+        return transport::run_proxy(stream);
+    }
+    match UnixListener::bind(&path) {
+        Ok(listener) => {
+            // 退出时删掉 socket 文件
+            let _guard = transport::SocketGuard(path);
+            run_daemon(listener)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            // socket 文件还在但连不上：上一个 daemon 没清理干净，删掉重来
+            match UnixStream::connect(&path) {
+                Ok(stream) => transport::run_proxy(stream),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    run_daemon(UnixListener::bind(&path)?)
+                }
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// 第一个启动的进程：拿自己的 stdio 当第 0 个客户端，另在 socket 上接收其余窗口。
+fn run_daemon(listener: UnixListener) -> anyhow::Result<()> {
+    let (connection, io_threads) = Connection::stdio();
+    let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
+    let clients: transport::ClientMap = Default::default();
+    transport::spawn_accept(listener, inbound_tx, clients.clone());
+    serve(connection, Some(inbound_rx), clients)?;
+    io_threads.join()?;
+    Ok(())
+}
+
+/// 在主连接上完成握手并运行主循环，直到客户端发来 `exit`。
+fn serve(
+    connection: Connection,
+    inbound_rx: Option<crossbeam_channel::Receiver<transport::Inbound>>,
+    clients: transport::ClientMap,
+) -> anyhow::Result<()> {
     let (id, params) = connection.initialize_start()?;
     let raw_caps = params
         .get("capabilities")
@@ -448,6 +500,6 @@ fn serve(connection: Connection) -> anyhow::Result<()> {
     });
     connection.initialize_finish(id, result)?;
 
-    let state = GlobalState::new(connection.sender.clone(), config, roots);
-    state.run(connection)
+    let state = GlobalState::new(connection.sender.clone(), config, roots, clients);
+    state.run(connection, inbound_rx)
 }

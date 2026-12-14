@@ -27,12 +27,15 @@ use crate::{
     library_files::LibraryFiles,
     library_snapshot, lsp_ext, project_classpath,
     proto::{self, Doc},
+    server_capabilities,
     task_pool::{TaskPool, Tier},
+    transport::{ClientId, ClientMap, Inbound},
+    workspace_roots,
 };
 
 /// 工作线程送回主线程的结果。
 pub enum Task {
-    Response(Response),
+    Response(ClientId, Response),
     Diagnostics {
         url: Url,
         version: Option<i32>,
@@ -179,10 +182,15 @@ fn is_build_file(path: &Path) -> bool {
 
 pub struct GlobalState {
     sender: Sender<Message>,
+    /// 所有客户端：编号 → 发回通道。0 号是 stdio 上的主连接。
+    clients: ClientMap,
+    /// 当前正在处理哪个客户端的消息（响应和通知发回给它）
+    current_client: ClientId,
+    /// 每个客户端各自的请求队列：请求 id 由客户端生成，可能冲突
+    req_queues: FxHashMap<ClientId, lsp_server::ReqQueue<(String, Instant), ResponseHandler>>,
     task_tx: Sender<Task>,
     task_rx: Receiver<Task>,
     pool: TaskPool,
-    req_queue: lsp_server::ReqQueue<(String, Instant), ResponseHandler>,
     host: AnalysisHost,
     vfs: Arc<RwLock<Vfs>>,
     pub(crate) config: Arc<Config>,
@@ -241,14 +249,23 @@ pub struct GlobalState {
 }
 
 impl GlobalState {
-    pub fn new(sender: Sender<Message>, config: Config, roots: Vec<PathBuf>) -> GlobalState {
+    pub fn new(
+        sender: Sender<Message>,
+        config: Config,
+        roots: Vec<PathBuf>,
+        clients: ClientMap,
+    ) -> GlobalState {
         let (task_tx, task_rx) = unbounded();
+        // 0 号客户端就是当前 stdio 连接本身
+        clients.lock().unwrap().insert(ClientId(0), sender.clone());
         GlobalState {
             sender,
+            clients,
+            current_client: ClientId(0),
+            req_queues: FxHashMap::default(),
             task_tx,
             task_rx,
             pool: TaskPool::new(),
-            req_queue: lsp_server::ReqQueue::default(),
             host: AnalysisHost::new(),
             vfs: Arc::new(RwLock::new(Vfs::default())),
             config: Arc::new(config),
@@ -297,11 +314,26 @@ impl GlobalState {
         }
     }
 
-    pub fn run(mut self, connection: Connection) -> anyhow::Result<()> {
+    pub fn run(
+        mut self,
+        connection: Connection,
+        inbound_rx: Option<Receiver<Inbound>>,
+    ) -> anyhow::Result<()> {
         self.register_watchers();
         self.start_project_load();
+        // 共享模式下才有第 1 个及以后的连接；原模式用一个永不触发的通道占位。
+        let never_rx = crossbeam_channel::never::<Inbound>();
+        let inbound = inbound_rx.as_ref().unwrap_or(&never_rx);
+        // 主连接（第一个窗口的 stdin）断开后，只要还有共享连接就继续服务。
+        let never_msg = crossbeam_channel::never::<Message>();
+        let mut primary_alive = true;
 
         loop {
+            let primary = if primary_alive {
+                &connection.receiver
+            } else {
+                &never_msg
+            };
             let bean_markers_timer = match self.bean_markers_changed_at {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
@@ -327,8 +359,15 @@ impl GlobalState {
                 None => crossbeam_channel::never(),
             };
             select! {
-                recv(connection.receiver) -> message => {
-                    let Ok(message) = message else { return Ok(()) };
+                recv(primary) -> message => {
+                    let Ok(message) = message else {
+                        primary_alive = false;
+                        self.clients.lock().unwrap().remove(&ClientId(0));
+                        if self.clients.lock().unwrap().is_empty() {
+                            return Ok(());
+                        }
+                        continue;
+                    };
                     match message {
                         Message::Request(request) => self.on_request(request),
                         Message::Notification(notification) => {
@@ -338,6 +377,17 @@ impl GlobalState {
                             self.on_notification(notification);
                         }
                         Message::Response(response) => self.on_client_response(response),
+                    }
+                }
+                recv(inbound) -> message => {
+                    if let Ok(inbound) = message {
+                        self.dispatch_inbound(inbound);
+                        if !primary_alive
+                            && inbound_rx.is_some()
+                            && self.clients.lock().unwrap().is_empty()
+                        {
+                            return Ok(());
+                        }
                     }
                 }
                 recv(self.task_rx) -> task => {
@@ -375,18 +425,149 @@ impl GlobalState {
         }
     }
 
+    /// 处理来自共享连接（第 1 个及以后）的消息。
+    fn dispatch_inbound(&mut self, inbound: Inbound) {
+        let Inbound::Message(client, message) = inbound else {
+            if let Inbound::Closed(client) = inbound {
+                self.clients.lock().unwrap().remove(&client);
+                self.req_queues.remove(&client);
+            }
+            return;
+        };
+        self.current_client = client;
+        match message {
+            Message::Request(request) => {
+                if request.method == lsp_types::request::Initialize::METHOD {
+                    self.on_secondary_initialize(client, request);
+                } else {
+                    self.on_request(request);
+                }
+            }
+            Message::Notification(notification) => {
+                if notification.method == lsp_types::notification::Exit::METHOD {
+                    self.clients.lock().unwrap().remove(&client);
+                    self.req_queues.remove(&client);
+                    self.current_client = ClientId(0);
+                    return;
+                }
+                self.on_notification(notification);
+            }
+            Message::Response(response) => self.on_client_response(response),
+        }
+        self.current_client = ClientId(0);
+    }
+
+    /// 后加入的窗口的 `initialize`：不新建分析状态，只把自己的根并入共享工作区。
+    fn on_secondary_initialize(&mut self, client: ClientId, request: Request) {
+        let result = (|| -> anyhow::Result<serde_json::Value> {
+            let params: lsp_types::InitializeParams = serde_json::from_value(request.params)?;
+            let mut added = false;
+            for root in workspace_roots(&params) {
+                if !self.roots.contains(&root) {
+                    self.roots.push(root);
+                    added = true;
+                }
+            }
+            if added {
+                // 首次导入会把 begin 广播给所有窗口，导入完成时 end 也广播。
+                let was_loading = self.loading;
+                self.start_project_load();
+                if was_loading {
+                    // 这次根只是并进了正在进行的导入：新窗口错过了 begin，补一条给它。
+                    self.start_progress_for(
+                        client,
+                        LOAD_TOKEN,
+                        base_db::trs!("导入工程", "Importing project"),
+                    );
+                }
+            } else if self.loading {
+                // 别的窗口已经触发了全量导入：让这个窗口也看到正在导入，避免它一直等。
+                self.start_progress_for(
+                    client,
+                    LOAD_TOKEN,
+                    base_db::trs!("导入工程", "Importing project"),
+                );
+            } else {
+                // 工程早已导入完成：补一对 begin/end，让窗口的导入提示能收尾。
+                self.start_progress_for(
+                    client,
+                    LOAD_TOKEN,
+                    base_db::trs!("导入工程", "Importing project"),
+                );
+                self.notify_to::<lsp_types::notification::Progress>(client, lsp_types::ProgressParams {
+                    token: lsp_types::NumberOrString::String(LOAD_TOKEN.to_owned()),
+                    value: lsp_types::ProgressParamsValue::WorkDone(
+                        lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd { message: None }),
+                    ),
+                });
+            }
+            Ok(serde_json::json!({
+                "capabilities": server_capabilities(&self.config)?,
+                "serverInfo": { "name": "java-analyzer", "version": env!("CARGO_PKG_VERSION") },
+            }))
+        })();
+        let response = match result {
+            Ok(result) => Response {
+                id: request.id,
+                result: Some(result),
+                error: None,
+            },
+            Err(err) => Response {
+                id: request.id,
+                result: None,
+                error: Some(lsp_server::ResponseError {
+                    code: ErrorCode::InternalError as i32,
+                    message: format!("{err:#}"),
+                    data: None,
+                }),
+            },
+        };
+        let sender = self.clients.lock().unwrap().get(&client).cloned();
+        tracing::info!(
+            "次级 initialize 回复: client={client:?}, sender_found={}, id={:?}",
+            sender.is_some(),
+            response.id
+        );
+        if let Some(sender) = sender {
+            let _ = sender.send(Message::Response(response));
+        }
+    }
+
     // ------------------------------------------------------------------
     // 发送
     // ------------------------------------------------------------------
 
     fn send(&self, message: Message) {
-        // 客户端断开后发送会失败；主循环随后会因为接收端关闭而退出
-        let _ = self.sender.send(message);
+        // 优先发给当前正在处理的客户端；客户端断开后发送会失败，主循环随后因接收端关闭而退出
+        let sender = {
+            let clients = self.clients.lock().unwrap();
+            clients
+                .get(&self.current_client)
+                .or_else(|| clients.get(&ClientId(0)))
+                .cloned()
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(message);
+        }
+    }
+
+    /// 当前客户端的请求队列。请求 id 是客户端本地的，多个窗口之间可能重复。
+    fn req_queue(&mut self) -> &mut lsp_server::ReqQueue<(String, Instant), ResponseHandler> {
+        self.req_queues.entry(self.current_client).or_default()
     }
 
     pub(crate) fn notify<N: lsp_types::notification::Notification>(&self, params: N::Params) {
         let params = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
         self.send(Message::Notification(Notification {
+            method: N::METHOD.to_owned(),
+            params,
+        }));
+    }
+
+    /// 定向通知：只发给指定客户端。
+    fn notify_to<N: lsp_types::notification::Notification>(&self, client: ClientId, params: N::Params) {
+        let params = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
+        self.send_to(client, Message::Notification(Notification {
             method: N::METHOD.to_owned(),
             params,
         }));
@@ -398,17 +579,73 @@ impl GlobalState {
         handler: ResponseHandler,
     ) {
         let request = self
-            .req_queue
+            .req_queue()
             .outgoing
             .register(R::METHOD.to_owned(), params, handler);
         self.send(Message::Request(request));
     }
 
+    /// 定向请求：发给指定客户端，响应回到该客户端的 outgoing 队列。
+    fn request_to<R: lsp_types::request::Request>(
+        &mut self,
+        client: ClientId,
+        params: R::Params,
+        handler: ResponseHandler,
+    ) {
+        let request = self
+            .req_queues
+            .entry(client)
+            .or_default()
+            .outgoing
+            .register(R::METHOD.to_owned(), params, handler);
+        self.send_to(client, Message::Request(request));
+    }
+
     /// 回复一个请求。已经被取消（并回复过）的请求不再回复。
     fn respond(&mut self, response: Response) {
-        if let Some((method, start)) = self.req_queue.incoming.complete(&response.id) {
+        let completed = self.req_queue().incoming.complete(&response.id);
+        if let Some((method, start)) = completed {
             tracing::debug!("{method} 耗时 {:?}", start.elapsed());
             self.send(Message::Response(response));
+        }
+    }
+
+    /// 把响应发回发起请求的客户端（工作线程的回复用这个，避免误发到当前客户端）。
+    fn respond_to(&mut self, client: ClientId, response: Response) {
+        let completed = self
+            .req_queues
+            .entry(client)
+            .or_default()
+            .incoming
+            .complete(&response.id);
+        if let Some((method, start)) = completed {
+            tracing::debug!("{method} 耗时 {:?}", start.elapsed());
+            self.send_to(client, Message::Response(response));
+        }
+    }
+
+    /// 向指定客户端发送消息。客户端断开后发送会失败，主循环随后因接收端关闭而退出。
+    fn send_to(&self, client: ClientId, message: Message) {
+        let sender = {
+            let clients = self.clients.lock().unwrap();
+            clients.get(&client).or_else(|| clients.get(&ClientId(0))).cloned()
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(message);
+        }
+    }
+
+    /// 通知所有客户端：共享工作区时诊断等结果要广播，不能只发给主窗口。
+    fn notify_all<N: lsp_types::notification::Notification>(&self, params: N::Params) {
+        let params = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
+        let message = Message::Notification(Notification {
+            method: N::METHOD.to_owned(),
+            params,
+        });
+        let senders: Vec<Sender<Message>> =
+            self.clients.lock().unwrap().values().cloned().collect();
+        for sender in senders {
+            let _ = sender.send(message.clone());
         }
     }
 
@@ -423,14 +660,23 @@ impl GlobalState {
         if !self.config.work_done_progress {
             return;
         }
+        let clients: Vec<ClientId> = self.clients.lock().unwrap().keys().copied().collect();
+        for client in clients {
+            self.start_progress_for(client, token, title);
+        }
+    }
+
+    /// 给指定客户端开一条进度（多窗口共享时每个窗口各自一条）。
+    fn start_progress_for(&mut self, client: ClientId, token: &str, title: &str) {
         let token = lsp_types::NumberOrString::String(token.to_owned());
-        self.request::<lsp_types::request::WorkDoneProgressCreate>(
+        self.request_to::<lsp_types::request::WorkDoneProgressCreate>(
+            client,
             lsp_types::WorkDoneProgressCreateParams {
                 token: token.clone(),
             },
             |_, _| {},
         );
-        self.notify::<lsp_types::notification::Progress>(lsp_types::ProgressParams {
+        self.notify_to::<lsp_types::notification::Progress>(client, lsp_types::ProgressParams {
             token,
             value: lsp_types::ProgressParamsValue::WorkDone(lsp_types::WorkDoneProgress::Begin(
                 lsp_types::WorkDoneProgressBegin {
@@ -447,12 +693,18 @@ impl GlobalState {
         if !self.config.work_done_progress {
             return;
         }
-        self.notify::<lsp_types::notification::Progress>(lsp_types::ProgressParams {
-            token: lsp_types::NumberOrString::String(token.to_owned()),
-            value: lsp_types::ProgressParamsValue::WorkDone(lsp_types::WorkDoneProgress::End(
-                lsp_types::WorkDoneProgressEnd { message },
-            )),
-        });
+        let token = lsp_types::NumberOrString::String(token.to_owned());
+        let clients: Vec<ClientId> = self.clients.lock().unwrap().keys().copied().collect();
+        for client in clients {
+            self.notify_to::<lsp_types::notification::Progress>(client, lsp_types::ProgressParams {
+                token: token.clone(),
+                value: lsp_types::ProgressParamsValue::WorkDone(lsp_types::WorkDoneProgress::End(
+                    lsp_types::WorkDoneProgressEnd {
+                        message: message.clone(),
+                    },
+                )),
+            });
+        }
     }
 
     /// 请客户端监听源码和构建文件的变化。
@@ -504,7 +756,7 @@ impl GlobalState {
     // ------------------------------------------------------------------
 
     fn on_request(&mut self, request: Request) {
-        self.req_queue
+        self.req_queue()
             .incoming
             .register(request.id.clone(), (request.method.clone(), Instant::now()));
 
@@ -771,7 +1023,8 @@ impl GlobalState {
     }
 
     fn on_client_response(&mut self, response: Response) {
-        if let Some(handler) = self.req_queue.outgoing.complete(response.id.clone()) {
+        let handler = self.req_queue().outgoing.complete(response.id.clone());
+        if let Some(handler) = handler {
             handler(self, response);
         }
     }
@@ -805,7 +1058,8 @@ impl GlobalState {
                     lsp_types::NumberOrString::String(id) => id.into(),
                 };
                 // 立刻回复"已取消"；任务稍后算完时发现请求已不在队列里，结果被丢弃
-                if let Some(response) = self.req_queue.incoming.cancel(id) {
+                let cancelled = self.req_queue().incoming.cancel(id);
+                if let Some(response) = cancelled {
                     self.send(Message::Response(response));
                 }
             }
@@ -1610,7 +1864,7 @@ impl GlobalState {
         self.end_progress(LOAD_TOKEN, None);
         // 导入期间存起来的请求；客户端已经取消了的不再处理
         for request in std::mem::take(&mut self.deferred_requests) {
-            if !self.req_queue.incoming.is_completed(&request.id) {
+            if !self.req_queue().incoming.is_completed(&request.id) {
                 self.dispatch(request);
             }
         }
@@ -1652,7 +1906,7 @@ impl GlobalState {
 
     fn on_task(&mut self, task: Task) {
         match task {
-            Task::Response(response) => self.respond(response),
+            Task::Response(client, response) => self.respond_to(client, response),
             Task::Diagnostics {
                 url,
                 version,
@@ -1666,7 +1920,7 @@ impl GlobalState {
                 if version.is_some() && current != version {
                     return;
                 }
-                self.notify::<lsp_types::notification::PublishDiagnostics>(
+                self.notify_all::<lsp_types::notification::PublishDiagnostics>(
                     lsp_types::PublishDiagnosticsParams {
                         uri: url,
                         diagnostics,
@@ -1792,6 +2046,7 @@ impl Dispatcher<'_> {
         };
 
         let snap = self.state.snapshot();
+        let client = self.state.current_client;
         let tx = self.state.task_tx.clone();
         self.state.pool.spawn(tier, move || {
             let outcome =
@@ -1825,7 +2080,7 @@ impl Dispatcher<'_> {
                     ),
                 ),
             };
-            let _ = tx.send(Task::Response(response));
+            let _ = tx.send(Task::Response(client, response));
         });
         self
     }
