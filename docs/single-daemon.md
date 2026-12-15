@@ -39,7 +39,7 @@ OpenIDEA 的 Update 会重置 `tools/java-analyzer` 目录，被覆盖后按下�
 ## 已知限制
 - OpenIDEA Update 会重置 tools 目录（需重新部署）
 - OpenIDEA 配置页的 Arguments 不写入 settings.toml（`args`/`arguments` 键均未被识别），只能用壳脚本注入；UI 里显示的参数即实际参数
-- 第 0 个窗口关闭后 daemon 仍在，但不再加载新项目（其余窗口继续可用）
+- 每个窗口的 `shutdown`/`exit` 只作用于该窗口：第 0 个窗口关闭后 daemon 继续服务其余窗口，其他窗口的请求不受影响
 - 所有窗口关闭后 daemon 退出并自删 socket
 
 ## 回滚

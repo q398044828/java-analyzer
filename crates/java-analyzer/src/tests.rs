@@ -99,7 +99,19 @@ impl Client {
             next_id: 0,
             notifications: Vec::new(),
         };
-        let result = client.request_raw(
+        client.handshake(root, capabilities, options, locale);
+        client
+    }
+
+    /// 走 `initialize` 握手并发送 `initialized`。
+    fn handshake(
+        &mut self,
+        root: &Path,
+        capabilities: Value,
+        options: Value,
+        locale: Option<&str>,
+    ) {
+        let result = self.request_raw(
             "initialize",
             json!({
                 "processId": null,
@@ -129,8 +141,7 @@ impl Client {
         ] {
             assert_eq!(result["capabilities"]["experimental"][method], true);
         }
-        client.notify_raw("initialized", json!({}));
-        client
+        self.notify_raw("initialized", json!({}));
     }
 
     fn notify_raw(&self, method: &str, params: Value) {
@@ -258,12 +269,90 @@ impl Client {
         }
     }
 
+    /// 发 `shutdown` + `exit`。只有单客户端模式下才由自己 join 服务器线程。
     fn shutdown(mut self) {
         let result = self.request_raw(lsp_types::request::Shutdown::METHOD, Value::Null);
         assert!(result.is_null());
         self.notify_raw(lsp_types::notification::Exit::METHOD, Value::Null);
-        let server = self.server.take().unwrap();
-        server
+        if let Some(server) = self.server.take() {
+            server
+                .join()
+                .expect("服务器线程 panic")
+                .expect("服务器以错误退出");
+        }
+    }
+}
+
+/// 共享多窗口模式的测试环境：一个内存 daemon，可接入多个“窗口”。
+struct SharedDaemon {
+    clients: crate::transport::ClientMap,
+    inbound: crossbeam_channel::Sender<crate::transport::Inbound>,
+    server: Option<JoinHandle<anyhow::Result<()>>>,
+    next_client: std::cell::Cell<u64>,
+}
+
+impl SharedDaemon {
+    /// 启动 daemon 并接入主窗口（0 号客户端，对应 stdio 连接）。
+    fn start(root: &Path) -> (Client, SharedDaemon) {
+        let (server_side, client_side) = Connection::memory();
+        let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
+        let clients: crate::transport::ClientMap = Default::default();
+        let server_clients = clients.clone();
+        let server =
+            std::thread::spawn(move || crate::serve(server_side, Some(inbound_rx), server_clients));
+        let mut primary = Client {
+            connection: client_side,
+            server: None,
+            next_id: 0,
+            notifications: Vec::new(),
+        };
+        primary.handshake(root, json!({}), Value::Null, None);
+        (
+            primary,
+            SharedDaemon {
+                clients,
+                inbound: inbound_tx,
+                server: Some(server),
+                next_client: std::cell::Cell::new(1),
+            },
+        )
+    }
+
+    /// 连接一个新的共享窗口（等价于 daemon socket 上多一条连接）。
+    fn connect(&self, root: &Path) -> Client {
+        let id = crate::transport::ClientId(self.next_client.get());
+        self.next_client.set(self.next_client.get() + 1);
+        let (server_side, client_side) = Connection::memory();
+        let Connection { sender, receiver } = server_side;
+        self.clients.lock().unwrap().insert(id, sender);
+        let inbound = self.inbound.clone();
+        let clients = self.clients.clone();
+        std::thread::spawn(move || {
+            while let Ok(message) = receiver.recv() {
+                if inbound
+                    .send(crate::transport::Inbound::Message(id, message))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = inbound.send(crate::transport::Inbound::Closed(id));
+            clients.lock().unwrap().remove(&id);
+        });
+        let mut client = Client {
+            connection: client_side,
+            server: None,
+            next_id: 0,
+            notifications: Vec::new(),
+        };
+        client.handshake(root, json!({}), Value::Null, None);
+        client
+    }
+
+    fn join(mut self) {
+        self.server
+            .take()
+            .unwrap()
             .join()
             .expect("服务器线程 panic")
             .expect("服务器以错误退出");
@@ -6772,4 +6861,88 @@ fn attach_sources_applies_to_snapshot_only_libraries() {
         "{origin}"
     );
     client.shutdown();
+}
+
+/// 共享模式下第二个窗口接入后，在主窗口文件里查 Greeter 的 definition 参数。
+fn main_greeter_definition_params(project: &TempProject) -> Value {
+    json!({
+        "textDocument": { "uri": project.url("src/app/Main.java") },
+        "position": position_of(MAIN, "Greeter greeter", 0, 1),
+    })
+}
+
+#[test]
+fn secondary_shutdown_does_not_affect_other_windows() {
+    let project = manual_project();
+    let (mut primary, shared) = SharedDaemon::start(&project.root);
+    let main_url = project.url("src/app/Main.java");
+    primary.open(&main_url, MAIN);
+    wait_until_loaded(&mut primary, &project);
+
+    let mut secondary = shared.connect(&project.root);
+    let params = main_greeter_definition_params(&project);
+    let result = secondary.request_raw("textDocument/definition", params.clone());
+    assert!(
+        result.as_array().is_some_and(|locations| !locations.is_empty()),
+        "secondary definition: {result}"
+    );
+
+    // 第二个窗口自己 shutdown+exit：不能污染其他窗口
+    secondary.shutdown();
+    let result = primary.request_raw("textDocument/definition", params);
+    assert!(
+        result.as_array().is_some_and(|locations| !locations.is_empty()),
+        "secondary shutdown 后 primary 的请求被拒绝: {result}"
+    );
+
+    primary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn primary_exit_keeps_shared_window_working() {
+    let project = manual_project();
+    let (mut primary, shared) = SharedDaemon::start(&project.root);
+    let main_url = project.url("src/app/Main.java");
+    primary.open(&main_url, MAIN);
+    wait_until_loaded(&mut primary, &project);
+
+    let mut secondary = shared.connect(&project.root);
+    let params = main_greeter_definition_params(&project);
+
+    // 主窗口退出（shutdown + exit）：共享窗口还在，daemon 应继续服务
+    primary.shutdown();
+    let result = secondary.request_raw("textDocument/definition", params);
+    assert!(
+        result.as_array().is_some_and(|locations| !locations.is_empty()),
+        "primary 退出后 secondary definition: {result}"
+    );
+
+    secondary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn single_client_shutdown_still_rejects_later_requests() {
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+
+    // 原 stdio 单客户端语义不变：shutdown 之后自己的请求被拒绝
+    let shutdown = client.send_request(lsp_types::request::Shutdown::METHOD, Value::Null);
+    let response = client.wait_response(&shutdown);
+    assert!(response.error.is_none(), "shutdown 响应: {response:?}");
+
+    let id = client.send_request("textDocument/definition", main_greeter_definition_params(&project));
+    let response = client.wait_response(&id);
+    let error = response.error.expect("shutdown 之后请求应被拒绝");
+    assert_eq!(error.message, "The server is shutting down", "{error:?}");
+
+    client.notify_raw(lsp_types::notification::Exit::METHOD, Value::Null);
+    let server = client.server.take().unwrap();
+    server
+        .join()
+        .expect("服务器线程 panic")
+        .expect("服务器以错误退出");
 }
