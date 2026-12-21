@@ -40,6 +40,8 @@ pub enum Task {
         url: Url,
         version: Option<i32>,
         diagnostics: Vec<lsp_types::Diagnostic>,
+        /// 本次诊断要推给哪些客户端（各客户端的 pullDiagnostics 能力可能不同）
+        clients: Vec<ClientId>,
     },
     ProjectLoaded(Box<ProjectLoad>),
     Primed {
@@ -78,12 +80,15 @@ pub struct ProjectLoad {
     pub files: Vec<LoadedFile>,
     /// Spring 配置文件
     pub configs: Vec<LoadedFile>,
+    /// 发起这次导入的客户端配置里的源码兜底编码
+    pub fallback_encoding: Option<&'static vfs::Encoding>,
 }
 
 /// 发到工作线程上的只读视图。
 pub struct Snapshot {
     pub analysis: Analysis,
     pub config: Arc<Config>,
+    pub lang: base_db::Lang,
     pub vfs: Arc<RwLock<Vfs>>,
     pub libraries: Arc<LibraryFiles>,
     pub semantic_tokens: Arc<proto::SemanticTokensCache>,
@@ -182,11 +187,28 @@ fn is_build_file(path: &Path) -> bool {
 }
 
 pub struct GlobalState {
-    sender: Sender<Message>,
-    /// 所有客户端：编号 → 发回通道。0 号是 stdio 上的主连接。
+    /// 所有客户端：编号 → 发回通道。stdio 模式下 0 号是主连接，daemon 模式下从 1 号起。
     clients: ClientMap,
-    /// 当前正在处理哪个客户端的消息（响应和通知发回给它）
-    current_client: ClientId,
+    /// 当前正在处理哪个客户端的消息（后台任务没有当前客户端时为 `None`）
+    current_client: Option<ClientId>,
+    /// 每个客户端自己的配置：来自各自的 `initialize`/`initializationOptions`，可再被
+    /// `didChangeConfiguration` 修改。共享 daemon 时不同窗口的选项互不影响。
+    client_configs: FxHashMap<ClientId, Arc<Config>>,
+    /// 每个客户端的界面语言
+    client_langs: FxHashMap<ClientId, base_db::Lang>,
+    /// 独立 daemon 模式：没有 stdio 主客户端，最后一个客户端断开后延迟退出
+    daemon: bool,
+    /// 引擎/后台任务使用的配置：stdio 模式是主客户端配置，daemon 模式是首个客户端的配置。
+    /// 导入工程需要所有根共用的选项（例如 maven/gradle 开关），后台任务也用它。
+    engine_config: Arc<Config>,
+    /// daemon 中提供 `engine_config` 的客户端；该客户端改配置时同步引擎配置
+    engine_client: Option<ClientId>,
+    /// daemon 空闲多久后退出
+    idle_timeout: Duration,
+    /// daemon 当前空闲截止时间；有客户端在线时为 `None`
+    idle_deadline: Option<Instant>,
+    /// 代码/工作区变化发生在导入进行中时，记下触发重载的客户端配置
+    reload_config: Option<Arc<Config>>,
     /// 每个客户端各自的请求队列：请求 id 由客户端生成，可能冲突
     req_queues: FxHashMap<ClientId, lsp_server::ReqQueue<(String, Instant), ResponseHandler>>,
     task_tx: Sender<Task>,
@@ -241,8 +263,9 @@ pub struct GlobalState {
     class_path_refresh_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
-    /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件
-    pending_skeletons: Vec<PathBuf>,
+    /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件，以及打开它的客户端
+    /// （初始内容模板/applyEdit 能力按该客户端的配置来）
+    pending_skeletons: Vec<(PathBuf, ClientId)>,
     /// 已经填过初始内容的文件（清空后重新打开不再填）
     skeleton_done: rustc_hash::FxHashSet<PathBuf>,
     /// 排队下载源码包的 jar；一次只下载一个
@@ -256,33 +279,31 @@ pub struct GlobalState {
 }
 
 impl GlobalState {
-    pub fn new(
-        sender: Sender<Message>,
-        config: Config,
-        roots: Vec<PathBuf>,
-        clients: ClientMap,
-    ) -> GlobalState {
+    fn empty(config: Arc<Config>, clients: ClientMap) -> GlobalState {
         let (task_tx, task_rx) = unbounded();
-        // 0 号客户端就是当前 stdio 连接本身
-        clients.lock().unwrap().insert(ClientId(0), sender.clone());
-        let mut client_roots = FxHashMap::default();
-        client_roots.insert(ClientId(0), roots.clone());
         GlobalState {
-            sender,
             clients,
-            current_client: ClientId(0),
+            current_client: None,
+            client_configs: FxHashMap::default(),
+            client_langs: FxHashMap::default(),
+            daemon: false,
+            engine_config: config.clone(),
+            engine_client: None,
+            idle_timeout: Duration::ZERO,
+            idle_deadline: None,
+            reload_config: None,
             req_queues: FxHashMap::default(),
             task_tx,
             task_rx,
             pool: TaskPool::new(),
             host: AnalysisHost::new(),
             vfs: Arc::new(RwLock::new(Vfs::default())),
-            config: Arc::new(config),
+            config,
             libraries: Arc::new(LibraryFiles::new()),
             semantic_tokens: Arc::default(),
             signatures: Arc::default(),
-            roots,
-            client_roots,
+            roots: Vec::new(),
+            client_roots: FxHashMap::default(),
             unload_roots: Vec::new(),
             project: Arc::new(ProjectGraph::default()),
             base_project: Arc::new(ProjectGraph::default()),
@@ -314,10 +335,40 @@ impl GlobalState {
         }
     }
 
+    pub fn new(
+        sender: Sender<Message>,
+        config: Config,
+        roots: Vec<PathBuf>,
+        clients: ClientMap,
+    ) -> GlobalState {
+        // 0 号客户端就是当前 stdio 连接本身
+        clients.lock().unwrap().insert(ClientId(0), sender);
+        let config = Arc::new(config);
+        let mut state = Self::empty(config.clone(), clients);
+        state.current_client = Some(ClientId(0));
+        state.engine_client = Some(ClientId(0));
+        state.client_langs.insert(ClientId(0), base_db::lang());
+        state.client_configs.insert(ClientId(0), config);
+        state.client_roots.insert(ClientId(0), roots.clone());
+        state.roots = roots;
+        state
+    }
+
+    /// 独立 daemon：没有任何 stdio 主客户端，等窗口通过 socket 接入。
+    pub fn new_daemon(config: Config, clients: ClientMap, idle_timeout: Duration) -> GlobalState {
+        let config = Arc::new(config);
+        let mut state = Self::empty(config, clients);
+        state.daemon = true;
+        state.idle_timeout = idle_timeout;
+        state.idle_deadline = Some(Instant::now() + idle_timeout);
+        state
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             analysis: self.host.analysis(),
             config: self.config.clone(),
+            lang: base_db::lang(),
             vfs: self.vfs.clone(),
             libraries: self.libraries.clone(),
             semantic_tokens: self.semantic_tokens.clone(),
@@ -325,9 +376,23 @@ impl GlobalState {
         }
     }
 
+    /// 针对某个客户端生成的快照：配置和界面语言都取该客户端自己的。
+    fn snapshot_for(&self, client: ClientId) -> Snapshot {
+        let mut snapshot = self.snapshot();
+        if let Some(config) = self.client_configs.get(&client) {
+            snapshot.config = config.clone();
+        }
+        snapshot.lang = self
+            .client_langs
+            .get(&client)
+            .copied()
+            .unwrap_or_else(base_db::lang);
+        snapshot
+    }
+
     pub fn run(
         mut self,
-        connection: Connection,
+        connection: Option<Connection>,
         inbound_rx: Option<Receiver<Inbound>>,
     ) -> anyhow::Result<()> {
         self.register_watchers();
@@ -337,13 +402,22 @@ impl GlobalState {
         let inbound = inbound_rx.as_ref().unwrap_or(&never_rx);
         // 主连接（第一个窗口的 stdin）断开后，只要还有共享连接就继续服务。
         let never_msg = crossbeam_channel::never::<Message>();
-        let mut primary_alive = true;
+        let mut primary_alive = connection.is_some();
 
         loop {
-            let primary = if primary_alive {
-                &connection.receiver
-            } else {
-                &never_msg
+            if self.daemon {
+                if self.clients.lock().unwrap().is_empty() {
+                    // 最后一个客户端断开后开始空闲倒计时；有新客户端连上会取消
+                    if self.idle_deadline.is_none() {
+                        self.idle_deadline = Some(Instant::now() + self.idle_timeout);
+                    }
+                } else {
+                    self.idle_deadline = None;
+                }
+            }
+            let primary = match (&connection, primary_alive) {
+                (Some(connection), true) => &connection.receiver,
+                _ => &never_msg,
             };
             let bean_markers_timer = match self.bean_markers_changed_at {
                 Some(at) => crossbeam_channel::at(at),
@@ -366,6 +440,10 @@ impl GlobalState {
                 None => crossbeam_channel::never(),
             };
             let class_path_refresh_timer = match self.class_path_refresh_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
+            let idle_timer = match self.idle_deadline {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
@@ -399,7 +477,8 @@ impl GlobalState {
                 recv(inbound) -> message => {
                     if let Ok(inbound) = message {
                         self.dispatch_inbound(inbound);
-                        if !primary_alive
+                        if !self.daemon
+                            && !primary_alive
                             && inbound_rx.is_some()
                             && self.clients.lock().unwrap().is_empty()
                         {
@@ -414,27 +493,52 @@ impl GlobalState {
                 }
                 recv(bean_markers_timer) -> _ => {
                     self.bean_markers_changed_at = None;
-                    self.notify::<lsp_ext::SpringBeanMarkersChanged>(serde_json::json!({}));
+                    self.notify_clients_where::<lsp_ext::SpringBeanMarkersChanged>(
+                        serde_json::json!({}),
+                        |cfg| cfg.spring_bean_markers_changed,
+                    );
                 }
                 recv(aop_markers_timer) -> _ => {
                     self.aop_markers_changed_at = None;
-                    self.notify::<lsp_ext::SpringAopMarkersChanged>(serde_json::json!({}));
+                    self.notify_clients_where::<lsp_ext::SpringAopMarkersChanged>(
+                        serde_json::json!({}),
+                        |cfg| cfg.spring_aop_markers_changed,
+                    );
                 }
                 recv(event_markers_timer) -> _ => {
                     self.event_markers_changed_at = None;
-                    self.notify::<lsp_ext::SpringEventMarkersChanged>(serde_json::json!({}));
+                    self.notify_clients_where::<lsp_ext::SpringEventMarkersChanged>(
+                        serde_json::json!({}),
+                        |cfg| cfg.spring_event_markers_changed,
+                    );
                 }
                 recv(config_associations_timer) -> _ => {
                     self.config_associations_changed_at = None;
-                    self.notify::<lsp_ext::SpringConfigAssociationsChanged>(serde_json::json!({}));
+                    self.notify_clients_where::<lsp_ext::SpringConfigAssociationsChanged>(
+                        serde_json::json!({}),
+                        |cfg| cfg.spring_config_associations_changed,
+                    );
                 }
                 recv(diagnostic_refresh_timer) -> _ => {
                     self.diagnostic_refresh_at = None;
-                    self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
+                    self.request_clients_where::<lsp_types::request::WorkspaceDiagnosticRefresh>(
+                        (),
+                        |cfg| cfg.pull_diagnostics && cfg.diagnostic_refresh,
+                    );
                 }
                 recv(class_path_refresh_timer) -> _ => {
                     self.class_path_refresh_at = None;
                     self.reload_class_path();
+                }
+                recv(idle_timer) -> _ => {
+                    if self.clients.lock().unwrap().is_empty() {
+                        tracing::info!(
+                            "daemon 空闲超时（{} ms），退出",
+                            self.idle_timeout.as_millis()
+                        );
+                        return Ok(());
+                    }
+                    self.idle_deadline = None;
                 }
             }
             self.process_changes();
@@ -488,21 +592,80 @@ impl GlobalState {
         self.clients.lock().unwrap().remove(&client);
         self.req_queues.remove(&client);
         self.shutting_down.remove(&client);
-        if self.client_roots.remove(&client).is_none() {
+        self.client_configs.remove(&client);
+        self.client_langs.remove(&client);
+        let mut engine_reload = false;
+        if self.engine_client == Some(client) {
+            // 提供引擎配置的窗口断开了：改由仍在线的一个窗口提供，全部断开时等新窗口
+            // initialize 重新指定。否则新窗口沿用旧窗口的 JDK/编码等设置。
+            let previous_engine = self.engine_config.clone();
+            // 只从已 initialize、有自己配置的在线客户端中选下一个引擎。刚连上但还没
+            // initialize 的窗口不算：否则它会被误记为 engine，等它 initialize 时不再
+            // 触发引擎配置切换和工程重载，新窗口会沿用旧窗口的 JDK / Maven 设置。
+            let next = {
+                let clients = self.clients.lock().unwrap();
+                self.client_configs
+                    .keys()
+                    .copied()
+                    .filter(|client| clients.contains_key(client))
+                    .min()
+            };
+            self.engine_client = next;
+            if let Some(next) = next {
+                if let Some(config) = self.client_configs.get(&next).cloned() {
+                    self.engine_config = config.clone();
+                    // 当前正在处理的是离开窗口的消息，先切到新引擎的配置和语言，
+                    // 这样随后触发的工程重载会用新引擎的设置。
+                    self.config = config.clone();
+                    config.apply_project_model_settings();
+                    if let Some(&lang) = self.client_langs.get(&next) {
+                        base_db::set_lang(lang);
+                    }
+                    engine_reload = config.project_model_differs_from(&previous_engine);
+                }
+            } else {
+                self.config = self.engine_config.clone();
+            }
+        }
+        let had_roots = self.client_roots.remove(&client).is_some();
+        if self.daemon && self.clients.lock().unwrap().is_empty() {
+            // daemon 先留着：等空闲超时再退出。期间重开的窗口（同一根）可直接复用已导入
+            // 工程；只有新客户端声明不同根时，`sync_roots` 才会把旧根卸载。
             return;
         }
-        let (_added, removed) = self.sync_roots();
-        if removed.is_empty() {
-            return;
+        let mut reload = engine_reload;
+        if had_roots {
+            let (_added, removed) = self.sync_roots();
+            if !removed.is_empty() {
+                self.queue_unload(removed);
+                reload = true;
+            }
         }
-        self.queue_unload(removed);
-        // 没有客户端了：主循环马上退出，不用再导入
-        if !self.clients.lock().unwrap().is_empty() {
+        if reload && !self.clients.lock().unwrap().is_empty() {
+            if engine_reload {
+                self.reload_config = Some(self.engine_config.clone());
+            }
             self.start_project_load();
         }
     }
 
-    /// 处理来自共享连接（第 1 个及以后）的消息。
+    /// 某个客户端自己的配置。
+    fn client_config(&self, client: ClientId) -> Option<&Config> {
+        self.client_configs.get(&client).map(|config| config.as_ref())
+    }
+
+    /// 是否至少有一个（或 stdio 模式下只有一个）客户端满足配置条件。
+    fn any_client_config(&self, predicate: impl Fn(&Config) -> bool) -> bool {
+        let clients = self.clients.lock().unwrap();
+        if clients.is_empty() {
+            return !self.daemon && predicate(&self.config);
+        }
+        clients
+            .keys()
+            .any(|client| self.client_config(*client).is_some_and(&predicate))
+    }
+
+    /// 处理来自共享连接（daemon 下所有连接都是共享连接）的消息。
     fn dispatch_inbound(&mut self, inbound: Inbound) {
         let Inbound::Message(client, message) = inbound else {
             if let Inbound::Closed(client) = inbound {
@@ -510,7 +673,17 @@ impl GlobalState {
             }
             return;
         };
-        self.current_client = client;
+        // 处理这条消息期间，按该客户端自己的配置/语言运行；结束后恢复原状。
+        let previous_client = self.current_client;
+        let previous_config = self.config.clone();
+        let previous_lang = base_db::lang();
+        self.current_client = Some(client);
+        if let Some(config) = self.client_configs.get(&client) {
+            self.config = config.clone();
+        }
+        if let Some(&lang) = self.client_langs.get(&client) {
+            base_db::set_lang(lang);
+        }
         match message {
             Message::Request(request) => {
                 if request.method == lsp_types::request::Initialize::METHOD {
@@ -522,73 +695,42 @@ impl GlobalState {
             Message::Notification(notification) => {
                 if notification.method == lsp_types::notification::Exit::METHOD {
                     self.remove_client(client);
-                    self.current_client = ClientId(0);
-                    return;
+                } else {
+                    self.on_notification(notification);
                 }
-                self.on_notification(notification);
             }
             Message::Response(response) => self.on_client_response(response),
         }
-        self.current_client = ClientId(0);
+        self.current_client = previous_client;
+        let mut restore_lang = previous_lang;
+        if self.daemon && previous_client.is_none() {
+            // 空闲时或处理完客户端消息后，回到在线引擎客户端（或仍保留的引擎配置）的配置/语言
+            self.config = self.engine_config.clone();
+            if let Some(lang) = self
+                .engine_client
+                .and_then(|client| self.client_langs.get(&client).copied())
+            {
+                restore_lang = lang;
+            }
+        } else {
+            self.config = previous_config;
+        }
+        base_db::set_lang(restore_lang);
     }
 
-    /// 后加入的窗口的 `initialize`：不新建分析状态，只把自己的根并入共享工作区。
+    /// 后加入的窗口的 `initialize`：不新建分析状态，只把自己的根并入共享工作区，
+    /// 同时读取并保存该客户端自己的 capabilities / initializationOptions / locale。
     fn on_secondary_initialize(&mut self, client: ClientId, request: Request) {
-        let result = (|| -> anyhow::Result<serde_json::Value> {
-            let params: lsp_types::InitializeParams = serde_json::from_value(request.params)?;
-            self.client_roots
-                .insert(client, workspace_roots(&params));
-            let (added, removed) = self.sync_roots();
-            let changed = added || !removed.is_empty();
-            if !removed.is_empty() {
-                self.queue_unload(removed);
-            }
-            if changed {
-                // 首次导入会把 begin 广播给所有窗口，导入完成时 end 也广播。
-                let was_loading = self.loading;
-                self.start_project_load();
-                if was_loading {
-                    // 这次根只是并进了正在进行的导入：新窗口错过了 begin，补一条给它。
-                    self.start_progress_for(
-                        client,
-                        LOAD_TOKEN,
-                        base_db::trs!("导入工程", "Importing project"),
-                    );
-                }
-            } else if self.loading {
-                // 别的窗口已经触发了全量导入：让这个窗口也看到正在导入，避免它一直等。
-                self.start_progress_for(
-                    client,
-                    LOAD_TOKEN,
-                    base_db::trs!("导入工程", "Importing project"),
-                );
-            } else {
-                // 工程早已导入完成：补一对 begin/end，让窗口的导入提示能收尾。
-                self.start_progress_for(
-                    client,
-                    LOAD_TOKEN,
-                    base_db::trs!("导入工程", "Importing project"),
-                );
-                self.notify_to::<lsp_types::notification::Progress>(client, lsp_types::ProgressParams {
-                    token: lsp_types::NumberOrString::String(LOAD_TOKEN.to_owned()),
-                    value: lsp_types::ProgressParamsValue::WorkDone(
-                        lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd { message: None }),
-                    ),
-                });
-            }
-            Ok(serde_json::json!({
-                "capabilities": server_capabilities(&self.config)?,
-                "serverInfo": { "name": "java-analyzer", "version": env!("CARGO_PKG_VERSION") },
-            }))
-        })();
+        let request_id = request.id.clone();
+        let result = self.initialize_secondary(client, request);
         let response = match result {
             Ok(result) => Response {
-                id: request.id,
+                id: request_id,
                 result: Some(result),
                 error: None,
             },
             Err(err) => Response {
-                id: request.id,
+                id: request_id,
                 result: None,
                 error: Some(lsp_server::ResponseError {
                     code: ErrorCode::InternalError as i32,
@@ -606,6 +748,88 @@ impl GlobalState {
         if let Some(sender) = sender {
             let _ = sender.send(Message::Response(response));
         }
+        // 该客户端支持动态注册文件监听时，请它监听工作区变化（每个客户端各自注册）
+        if self.client_config(client).is_some_and(|c| c.dynamic_watchers) {
+            self.register_watchers_for(client);
+        }
+    }
+
+    fn initialize_secondary(&mut self, client: ClientId, request: Request) -> anyhow::Result<serde_json::Value> {
+        let raw_caps = request
+            .params
+            .get("capabilities")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let params: lsp_types::InitializeParams = serde_json::from_value(request.params)?;
+        let mut config = Config::new(
+            &params.capabilities,
+            &raw_caps,
+            params.initialization_options.clone(),
+        );
+        config.client_name = params.client_info.as_ref().map(|info| info.name.clone());
+        let capabilities = server_capabilities(&config)?;
+        let config = Arc::new(config);
+        let lang = base_db::lang_of_locale(params.locale.as_deref());
+        base_db::set_lang(lang);
+        self.client_langs.insert(client, lang);
+        self.client_configs.insert(client, config.clone());
+        self.config = config.clone();
+        // 引擎配置提供者（daemon 里首个在线的窗口）决定全进程共用的工程导入选项。
+        // 空闲后重连时如果它换了一组导入选项（JDK/编码/Maven/Gradle），旧工程要按新配置重载。
+        let was_engine = self.engine_client.is_none();
+        let previous_engine = self.engine_config.clone();
+        if was_engine {
+            self.engine_client = Some(client);
+            self.engine_config = config.clone();
+            config.apply_project_model_settings();
+        }
+        let engine_reload = was_engine && config.project_model_differs_from(&previous_engine);
+        self.client_roots.insert(client, workspace_roots(&params));
+        let (added, removed) = self.sync_roots();
+        let changed = added || !removed.is_empty();
+        if !removed.is_empty() {
+            self.queue_unload(removed);
+        }
+        if changed || engine_reload {
+            if engine_reload {
+                self.reload_config = Some(config.clone());
+            }
+            // 首次导入会把 begin 广播给所有窗口，导入完成时 end 也广播。
+            let was_loading = self.loading;
+            self.start_project_load();
+            if was_loading {
+                // 这次根只是并进了正在进行的导入：新窗口错过了 begin，补一条给它。
+                self.start_progress_for(
+                    client,
+                    LOAD_TOKEN,
+                    base_db::trs!("导入工程", "Importing project"),
+                );
+            }
+        } else if self.loading {
+            // 别的窗口已经触发了全量导入：让这个窗口也看到正在导入，避免它一直等。
+            self.start_progress_for(
+                client,
+                LOAD_TOKEN,
+                base_db::trs!("导入工程", "Importing project"),
+            );
+        } else if config.work_done_progress {
+            // 工程早已导入完成：补一对 begin/end，让窗口的导入提示能收尾。
+            self.start_progress_for(
+                client,
+                LOAD_TOKEN,
+                base_db::trs!("导入工程", "Importing project"),
+            );
+            self.notify_to::<lsp_types::notification::Progress>(client, lsp_types::ProgressParams {
+                token: lsp_types::NumberOrString::String(LOAD_TOKEN.to_owned()),
+                value: lsp_types::ProgressParamsValue::WorkDone(
+                    lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd { message: None }),
+                ),
+            });
+        }
+        Ok(serde_json::json!({
+            "capabilities": capabilities,
+            "serverInfo": { "name": "java-analyzer", "version": env!("CARGO_PKG_VERSION") },
+        }))
     }
 
     // ------------------------------------------------------------------
@@ -613,11 +837,13 @@ impl GlobalState {
     // ------------------------------------------------------------------
 
     fn send(&self, message: Message) {
-        // 优先发给当前正在处理的客户端；客户端断开后发送会失败，主循环随后因接收端关闭而退出
+        // 优先发给当前正在处理的客户端；客户端断开后发送会失败。stdio 模式下最后回退到
+        // 0 号主连接；daemon 模式下后台任务没有当前客户端，就不发给任何人（需要广播的
+        // 调用方会显式用 notify_all / notify_clients_where）。
         let sender = {
             let clients = self.clients.lock().unwrap();
-            clients
-                .get(&self.current_client)
+            self.current_client
+                .and_then(|client| clients.get(&client))
                 .or_else(|| clients.get(&ClientId(0)))
                 .cloned()
         };
@@ -628,7 +854,8 @@ impl GlobalState {
 
     /// 当前客户端的请求队列。请求 id 是客户端本地的，多个窗口之间可能重复。
     fn req_queue(&mut self) -> &mut lsp_server::ReqQueue<(String, Instant), ResponseHandler> {
-        self.req_queues.entry(self.current_client).or_default()
+        let client = self.current_client.unwrap_or(ClientId(0));
+        self.req_queues.entry(client).or_default()
     }
 
     pub(crate) fn notify<N: lsp_types::notification::Notification>(&self, params: N::Params) {
@@ -701,10 +928,9 @@ impl GlobalState {
 
     /// 向指定客户端发送消息。客户端断开后发送会失败，主循环随后因接收端关闭而退出。
     fn send_to(&self, client: ClientId, message: Message) {
-        let sender = {
-            let clients = self.clients.lock().unwrap();
-            clients.get(&client).or_else(|| clients.get(&ClientId(0))).cloned()
-        };
+        // 严格按目标客户端发送；客户端已断开就丢弃，不能回退到 0 号主连接，
+        // 否则 stdio+shared 混合模式下会把次级窗口的响应/通知错发给主窗口。
+        let sender = self.clients.lock().unwrap().get(&client).cloned();
         if let Some(sender) = sender {
             let _ = sender.send(message);
         }
@@ -724,17 +950,48 @@ impl GlobalState {
         }
     }
 
-    pub(crate) fn show_message(&self, typ: lsp_types::MessageType, message: String) {
-        self.notify::<lsp_types::notification::ShowMessage>(lsp_types::ShowMessageParams {
-            typ,
-            message,
+    /// 只发给满足配置条件的客户端（各客户端 capabilities/options 可能不同）。
+    fn notify_clients_where<N: lsp_types::notification::Notification>(
+        &self,
+        params: N::Params,
+        allowed: impl Fn(&Config) -> bool,
+    ) {
+        let params = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
+        let message = Message::Notification(Notification {
+            method: N::METHOD.to_owned(),
+            params,
         });
+        let senders: Vec<Sender<Message>> = {
+            let clients = self.clients.lock().unwrap();
+            clients
+                .iter()
+                .filter(|(client, _)| {
+                    self.client_config(**client).is_some_and(|cfg| allowed(cfg))
+                })
+                .map(|(_, sender)| sender.clone())
+                .collect()
+        };
+        for sender in senders {
+            let _ = sender.send(message.clone());
+        }
+    }
+
+    pub(crate) fn show_message(&self, typ: lsp_types::MessageType, message: String) {
+        if self.current_client.is_some() {
+            self.notify::<lsp_types::notification::ShowMessage>(lsp_types::ShowMessageParams {
+                typ,
+                message,
+            });
+        } else {
+            // daemon 空闲或后台导入期间没有当前客户端：广播给在线窗口
+            self.notify_all::<lsp_types::notification::ShowMessage>(lsp_types::ShowMessageParams {
+                typ,
+                message,
+            });
+        }
     }
 
     fn begin_progress(&mut self, token: &str, title: &str) {
-        if !self.config.work_done_progress {
-            return;
-        }
         let clients: Vec<ClientId> = self.clients.lock().unwrap().keys().copied().collect();
         for client in clients {
             self.start_progress_for(client, token, title);
@@ -743,6 +1000,9 @@ impl GlobalState {
 
     /// 给指定客户端开一条进度（多窗口共享时每个窗口各自一条）。
     fn start_progress_for(&mut self, client: ClientId, token: &str, title: &str) {
+        if !self.client_config(client).is_some_and(|cfg| cfg.work_done_progress) {
+            return;
+        }
         let token = lsp_types::NumberOrString::String(token.to_owned());
         self.request_to::<lsp_types::request::WorkDoneProgressCreate>(
             client,
@@ -765,12 +1025,12 @@ impl GlobalState {
     }
 
     fn end_progress(&self, token: &str, message: Option<String>) {
-        if !self.config.work_done_progress {
-            return;
-        }
         let token = lsp_types::NumberOrString::String(token.to_owned());
         let clients: Vec<ClientId> = self.clients.lock().unwrap().keys().copied().collect();
         for client in clients {
+            if !self.client_config(client).is_some_and(|cfg| cfg.work_done_progress) {
+                continue;
+            }
             self.notify_to::<lsp_types::notification::Progress>(client, lsp_types::ProgressParams {
                 token: token.clone(),
                 value: lsp_types::ProgressParamsValue::WorkDone(lsp_types::WorkDoneProgress::End(
@@ -782,9 +1042,16 @@ impl GlobalState {
         }
     }
 
-    /// 请客户端监听源码和构建文件的变化。
+    /// 请支持动态注册监听的客户端监听源码和构建文件的变化。
     fn register_watchers(&mut self) {
-        if !self.config.dynamic_watchers {
+        let Some(client) = self.current_client else {
+            return;
+        };
+        self.register_watchers_for(client);
+    }
+
+    fn register_watchers_for(&mut self, client: ClientId) {
+        if !self.client_config(client).is_some_and(|cfg| cfg.dynamic_watchers) {
             return;
         }
         let globs = [
@@ -818,7 +1085,8 @@ impl GlobalState {
             method: lsp_types::notification::DidChangeWatchedFiles::METHOD.to_owned(),
             register_options: serde_json::to_value(options).ok(),
         };
-        self.request::<lsp_types::request::RegisterCapability>(
+        self.request_to::<lsp_types::request::RegisterCapability>(
+            client,
             lsp_types::RegistrationParams {
                 registrations: vec![registration],
             },
@@ -826,12 +1094,28 @@ impl GlobalState {
         );
     }
 
+    /// 向满足配置条件的每个客户端各发一条请求（各客户端 capabilities 可能不同）。
+    fn request_clients_where<R: lsp_types::request::Request>(
+        &mut self,
+        params: R::Params,
+        allowed: impl Fn(&Config) -> bool,
+    ) where
+        R::Params: Clone,
+    {
+        let clients: Vec<ClientId> = self.clients.lock().unwrap().keys().copied().collect();
+        for client in clients {
+            if self.client_config(client).is_some_and(|cfg| allowed(cfg)) {
+                self.request_to::<R>(client, params.clone(), |_, _| {});
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // 请求
     // ------------------------------------------------------------------
 
     fn on_request(&mut self, request: Request) {
-        let client = self.current_client;
+        let client = self.current_client.unwrap_or(ClientId(0));
         self.req_queue()
             .incoming
             .register(request.id.clone(), (request.method.clone(), Instant::now()));
@@ -900,7 +1184,7 @@ impl GlobalState {
                 || request.method == lsp_ext::ReplaceLibraries::METHOD
                 || request.method == project_classpath::METHOD)
         {
-            self.deferred_requests.push((self.current_client, request));
+            self.deferred_requests.push((client, request));
             return;
         }
         self.dispatch(request);
@@ -1079,7 +1363,7 @@ impl GlobalState {
             // 目录没有磁盘缓存：每次请求都重新索引（客户端的构建会写回同一个目录），
             // 再用指纹判断类的内容是否真的变了；没变就不重建类路径、不刷新诊断。
             // 目录容器要读并解析每个 class 文件，放到后台做，主循环才能继续处理编辑和取消。
-            let client = self.current_client;
+            let client = self.current_client.unwrap_or(ClientId(0));
             let tx = self.task_tx.clone();
             self.pool.spawn(Tier::Background, move || {
                 let class_path = Arc::new(project_model::build_class_path(&graph));
@@ -1288,7 +1572,7 @@ impl GlobalState {
                     .iter()
                     .filter_map(|f| proto::url_to_path(&f.uri).ok())
                     .collect();
-                let client = self.current_client;
+                let client = self.current_client.unwrap_or(ClientId(0));
                 let roots = self.client_roots.entry(client).or_default();
                 roots.retain(|root| !removed.contains(root));
                 for folder in &p.event.added {
@@ -1310,10 +1594,20 @@ impl GlobalState {
                 let Some(p) = params::<notif::DidChangeConfiguration>(notification) else {
                     return;
                 };
+                let client = self.current_client.unwrap_or(ClientId(0));
                 let mut config = (*self.config).clone();
                 let reload = config.update(p.settings);
-                self.config = Arc::new(config);
-                if reload {
+                let config = Arc::new(config);
+                self.config = config.clone();
+                // 只改发起配置变更的客户端；daemon 中首个客户端同时是引擎配置的来源
+                if let Some(existing) = self.client_configs.get_mut(&client) {
+                    *existing = config.clone();
+                }
+                if self.engine_client == Some(client) {
+                    self.engine_config = config.clone();
+                }
+                if reload && self.engine_client == Some(client) {
+                    self.reload_config = Some(config);
                     self.start_project_load();
                 }
             }
@@ -1389,7 +1683,7 @@ impl GlobalState {
     fn start_fallback_watcher(&mut self) {
         use notify::Watcher;
 
-        if self.config.dynamic_watchers {
+        if !self.any_client_config(|cfg| !cfg.dynamic_watchers) {
             return;
         }
         let tx = self.task_tx.clone();
@@ -1628,8 +1922,7 @@ impl GlobalState {
         // 客户端只在自己编辑文件时重新拉取诊断；磁盘上的改动（git、外部工具、自带的监听器）
         // 和关闭时丢弃的编辑它不知道，依赖这些文件的已打开文件要请它重新拉取
         if unseen
-            && self.config.pull_diagnostics
-            && self.config.diagnostic_refresh
+            && self.any_client_config(|cfg| cfg.pull_diagnostics && cfg.diagnostic_refresh)
             && self.diagnostic_refresh_at.is_none()
         {
             self.diagnostic_refresh_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
@@ -1639,41 +1932,62 @@ impl GlobalState {
         }
     }
 
-    /// push 模型：为所有打开的文件重新计算诊断。
+    /// push 模型：为所有打开的文件重新计算诊断，只推给不支持拉取的客户端。
     fn push_diagnostics(&mut self) {
-        if self.config.pull_diagnostics {
+        let targets: Vec<ClientId> = self
+            .clients
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .filter(|client| self.client_config(*client).is_some_and(|cfg| !cfg.pull_diagnostics))
+            .collect();
+        if targets.is_empty() {
             return;
         }
         let open: Vec<(FileId, i32)> = self.open_files.iter().map(|(id, v)| (*id, *v)).collect();
-        for (file_id, version) in open {
-            let snap = self.snapshot();
-            let tx = self.task_tx.clone();
-            self.pool.spawn(Tier::Normal, move || {
-                // 被取消时什么都不发：打断它的那次编辑会触发下一轮
-                if let Ok(Some((url, diagnostics))) = handlers::compute_diagnostics(&snap, file_id)
-                {
-                    let _ = tx.send(Task::Diagnostics {
-                        url,
-                        version: Some(version),
-                        diagnostics,
-                    });
-                }
-            });
+        for target in targets {
+            // 不同客户端的语言/配置可能不同，各算各的诊断；只推给这一个客户端。
+            for (file_id, version) in &open {
+                let snap = self.snapshot_for(target);
+                let tx = self.task_tx.clone();
+                let (file_id, version) = (*file_id, *version);
+                self.pool.spawn(Tier::Normal, move || {
+                    base_db::set_lang(snap.lang);
+                    // 被取消时什么都不发：打断它的那次编辑会触发下一轮
+                    if let Ok(Some((url, diagnostics))) =
+                        handlers::compute_diagnostics(&snap, file_id)
+                    {
+                        let _ = tx.send(Task::Diagnostics {
+                            url,
+                            version: Some(version),
+                            diagnostics,
+                            clients: vec![target],
+                        });
+                    }
+                });
+            }
         }
     }
 
     /// 输入或导入时修改接连到达：第一次修改之后等一小段时间再发，期间的修改都算在这一次里。
     fn notify_markers_changed(&mut self) {
-        if self.config.spring_bean_markers_changed && self.bean_markers_changed_at.is_none() {
+        if self.any_client_config(|cfg| cfg.spring_bean_markers_changed)
+            && self.bean_markers_changed_at.is_none()
+        {
             self.bean_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
-        if self.config.spring_aop_markers_changed && self.aop_markers_changed_at.is_none() {
+        if self.any_client_config(|cfg| cfg.spring_aop_markers_changed)
+            && self.aop_markers_changed_at.is_none()
+        {
             self.aop_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
-        if self.config.spring_event_markers_changed && self.event_markers_changed_at.is_none() {
+        if self.any_client_config(|cfg| cfg.spring_event_markers_changed)
+            && self.event_markers_changed_at.is_none()
+        {
             self.event_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
-        if self.config.spring_config_associations_changed
+        if self.any_client_config(|cfg| cfg.spring_config_associations_changed)
             && self.config_associations_changed_at.is_none()
         {
             self.config_associations_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
@@ -1684,12 +1998,18 @@ impl GlobalState {
     fn refresh_client(&mut self) {
         self.push_diagnostics();
         self.notify_markers_changed();
-        if self.config.pull_diagnostics && self.config.diagnostic_refresh {
+        if self.any_client_config(|cfg| cfg.pull_diagnostics && cfg.diagnostic_refresh) {
             self.diagnostic_refresh_at = None;
-            self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
+            self.request_clients_where::<lsp_types::request::WorkspaceDiagnosticRefresh>(
+                (),
+                |cfg| cfg.pull_diagnostics && cfg.diagnostic_refresh,
+            );
         }
-        if self.config.semantic_tokens_refresh {
-            self.request::<lsp_types::request::SemanticTokensRefresh>((), |_, _| {});
+        if self.any_client_config(|cfg| cfg.semantic_tokens_refresh) {
+            self.request_clients_where::<lsp_types::request::SemanticTokensRefresh>(
+                (),
+                |cfg| cfg.semantic_tokens_refresh,
+            );
         }
     }
 
@@ -1703,16 +2023,34 @@ impl GlobalState {
             self.reload_requested = true;
             return;
         }
+        if self.roots.is_empty() {
+            // 独立 daemon 在第一个窗口接入前没有工作区；等 initialize 之后再导入。
+            self.reload_requested = false;
+            self.reload_config = None;
+            return;
+        }
         self.loading = true;
         self.begin_progress(LOAD_TOKEN, base_db::trs!("导入工程", "Importing project"));
 
         let roots = self.roots.clone();
-        let options = self.config.load_options();
-        let fallback_encoding = self.config.fallback_encoding();
+        // 工程导入始终以引擎客户端的配置/语言为准；其他窗口改根或断开只触发重载，
+        // 不能把自己的 JDK/Maven/编码等选项带进共享工程。
+        let load_config = self
+            .reload_config
+            .take()
+            .unwrap_or_else(|| self.engine_config.clone());
+        load_config.apply_project_model_settings();
+        let options = load_config.load_options();
+        let fallback_encoding = load_config.fallback_encoding();
+        let load_lang = self
+            .engine_client
+            .and_then(|client| self.client_langs.get(&client).copied())
+            .unwrap_or_else(base_db::lang);
         let tx = self.task_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("ja-project-load".to_owned())
             .spawn(move || {
+                base_db::set_lang(load_lang);
                 let project = project_model::load_projects(&roots, &options);
                 let class_path = project_model::build_class_path(&project.graph);
                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
@@ -1734,6 +2072,7 @@ impl GlobalState {
                     class_path,
                     files,
                     configs,
+                    fallback_encoding,
                 })));
             });
         if let Err(err) = spawned {
@@ -1764,8 +2103,9 @@ impl GlobalState {
             return;
         }
         if self.loading && self.project.modules.is_empty() {
-            if !self.pending_skeletons.contains(&path) {
-                self.pending_skeletons.push(path);
+            let owner = self.current_client.unwrap_or(ClientId(0));
+            if !self.pending_skeletons.iter().any(|(pending, _)| pending == &path) {
+                self.pending_skeletons.push((path, owner));
             }
             return;
         }
@@ -1901,6 +2241,7 @@ impl GlobalState {
             class_path,
             files,
             configs,
+            fallback_encoding,
         } = load;
         for message in &project.messages {
             self.show_message(lsp_types::MessageType::WARNING, message.clone());
@@ -1914,7 +2255,7 @@ impl GlobalState {
             class_path.len(),
         );
         self.source_encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
-            .with_fallback(self.config.fallback_encoding());
+            .with_fallback(fallback_encoding);
         let mut graph = project.graph;
         self.attach_sources_to_libraries(&mut graph);
         self.base_project = Arc::new(graph);
@@ -1972,7 +2313,7 @@ impl GlobalState {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|id, _| !pruned_ids.contains(id));
             self.pending_skeletons
-                .retain(|path| !pruned_paths.contains(path));
+                .retain(|(path, _)| !pruned_paths.contains(path));
             self.skeleton_done
                 .retain(|path| !pruned_paths.contains(path));
             self.priming = false;
@@ -2037,14 +2378,41 @@ impl GlobalState {
             {
                 continue;
             }
-            let previous = std::mem::replace(&mut self.current_client, client);
+            let previous_client = std::mem::replace(&mut self.current_client, Some(client));
+            let previous_config = self.config.clone();
+            let previous_lang = base_db::lang();
+            if let Some(config) = self.client_configs.get(&client) {
+                self.config = config.clone();
+            }
+            if let Some(&lang) = self.client_langs.get(&client) {
+                base_db::set_lang(lang);
+            }
             if !self.req_queue().incoming.is_completed(&request.id) {
                 self.dispatch(request);
             }
-            self.current_client = previous;
+            self.current_client = previous_client;
+            self.config = previous_config;
+            base_db::set_lang(previous_lang);
         }
-        for path in std::mem::take(&mut self.pending_skeletons) {
+        for (path, client) in std::mem::take(&mut self.pending_skeletons) {
+            if self.shutting_down.contains(&client)
+                || !self.clients.lock().unwrap().contains_key(&client)
+            {
+                continue;
+            }
+            let previous_client = std::mem::replace(&mut self.current_client, Some(client));
+            let previous_config = self.config.clone();
+            let previous_lang = base_db::lang();
+            if let Some(config) = self.client_configs.get(&client) {
+                self.config = config.clone();
+            }
+            if let Some(&lang) = self.client_langs.get(&client) {
+                base_db::set_lang(lang);
+            }
             self.fill_new_file(path);
+            self.current_client = previous_client;
+            self.config = previous_config;
+            base_db::set_lang(previous_lang);
         }
 
         if self.reload_requested {
@@ -2086,6 +2454,7 @@ impl GlobalState {
                 url,
                 version,
                 diagnostics,
+                clients,
             } => {
                 // 过期的结果（文件在计算期间又被改了）直接丢弃
                 let current = proto::url_to_path(&url)
@@ -2095,13 +2464,32 @@ impl GlobalState {
                 if version.is_some() && current != version {
                     return;
                 }
-                self.notify_all::<lsp_types::notification::PublishDiagnostics>(
-                    lsp_types::PublishDiagnosticsParams {
-                        uri: url,
-                        diagnostics,
-                        version,
-                    },
-                );
+                let params = serde_json::to_value(lsp_types::PublishDiagnosticsParams {
+                    uri: url,
+                    diagnostics,
+                    version,
+                })
+                .unwrap_or(serde_json::Value::Null);
+                let message = Message::Notification(Notification {
+                    method: lsp_types::notification::PublishDiagnostics::METHOD.to_owned(),
+                    params,
+                });
+                let senders: Vec<Sender<Message>> = {
+                    let map = self.clients.lock().unwrap();
+                    clients
+                        .iter()
+                        .filter(|client| {
+                            !self.shutting_down.contains(client)
+                                && self
+                                    .client_config(**client)
+                                    .is_some_and(|cfg| !cfg.pull_diagnostics)
+                        })
+                        .filter_map(|client| map.get(client).cloned())
+                        .collect()
+                };
+                for sender in senders {
+                    let _ = sender.send(message.clone());
+                }
             }
             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
             Task::SourcesDownloaded { jar, sources } => {
@@ -2227,10 +2615,11 @@ impl Dispatcher<'_> {
             }
         };
 
-        let snap = self.state.snapshot();
-        let client = self.state.current_client;
+        let client = self.state.current_client.unwrap_or(ClientId(0));
+        let snap = self.state.snapshot_for(client);
         let tx = self.state.task_tx.clone();
         self.state.pool.spawn(tier, move || {
+            base_db::set_lang(snap.lang);
             let outcome =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(snap, params)));
             let response = match outcome {

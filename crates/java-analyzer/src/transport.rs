@@ -1,18 +1,23 @@
 //! 多客户端传输层。
 //!
 //! 每个编辑器窗口都通过 stdin/stdout 启动一个本程序。为了让所有窗口共享一份
-//! 分析状态（尤其是 JDK 索引），第一个启动的进程在 Unix socket 上监听
-//! （daemon），其余进程把自己 stdin/stdout 上的字节原样转发给这个 socket
-//! （proxy）。对编辑器来说，每个窗口仍然只是"起了一个 stdio 语言的服务器"。
+//! 分析状态（尤其是 JDK 索引），独立的 daemon 进程在 Unix socket 上监听
+//! （不占用任何窗口的 stdio、也不在同一进程组/会话里），各窗口进程只把自己
+//! stdin/stdout 上的字节原样转发给这个 socket（proxy）。第一个窗口发现没有
+//! daemon 时用 `setsid` 拉起一个脱离自己进程组的 `--daemon` 子进程。
 //!
 //! daemon 为 socket 上的每条连接起一对读写线程：读线程把 LSP 消息转成
 //! [`Inbound`] 送进主循环，写线程把主循环发给该客户端的消息按帧写回去。
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::io::{BufReader, BufWriter, Read as _, Write as _};
 use std::net::Shutdown;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -36,8 +41,14 @@ pub enum Inbound {
 pub type ClientMap = Arc<Mutex<HashMap<ClientId, Sender<Message>>>>;
 
 /// socket 文件名。权限控制到本人，临时目录在 macOS 上是每用户的。
+/// 测试或多实例隔离可用 `JAVA_ANALYZER_SOCKET` 覆盖。
 pub fn socket_path() -> PathBuf {
-    // 固定放 /tmp，方便跨窗口（以及排查时）命中同一个文件
+    if let Some(path) = std::env::var_os("JAVA_ANALYZER_SOCKET") {
+        if !path.is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    // 默认固定放 /tmp，方便跨窗口（以及排查时）命中同一个文件
     PathBuf::from("/tmp/java-analyzer-daemon.sock")
 }
 
@@ -50,11 +61,16 @@ impl Drop for SocketGuard {
     }
 }
 
+/// 立刻尝试连接一次；没有 daemon 时用于避免白等重试。
+pub fn connect_once(path: &Path) -> std::io::Result<UnixStream> {
+    UnixStream::connect(path)
+}
+
 /// daemon 已经起来、但还没开始 accept 时，连接会得到 ECONNREFUSED；
 /// 在竞态窗口里多试几次。
 pub fn connect_retry(path: &PathBuf) -> std::io::Result<UnixStream> {
     let mut last = None;
-    for _ in 0..40 {
+    for _ in 0..120 {
         match UnixStream::connect(path) {
             Ok(stream) => return Ok(stream),
             Err(err) => last = Some(err),
@@ -64,6 +80,89 @@ pub fn connect_retry(path: &PathBuf) -> std::io::Result<UnixStream> {
     Err(last.unwrap_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "java-analyzer daemon socket")
     }))
+}
+
+/// 已有 daemon 时返回 `None`；否则清理残留 socket 并绑定一个新的监听 socket。
+///
+/// 用同目录下的 `.lock` 文件加 `flock`，避免多个窗口同时拉起 daemon 时互相删掉
+/// 对方刚绑定的 socket。
+pub fn bind_daemon(path: &Path) -> std::io::Result<Option<(UnixListener, std::fs::File)>> {
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    // 用非阻塞加锁并在等待期间探测 socket：多个窗口同时拉起 daemon 时，
+    // 输家看到已有 daemon 就立刻退出，不能一直阻塞到赢家空闲退出。
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(err);
+        }
+        // 另一个 daemon 正持有锁；它若已经在监听就直接复用，绝不删它的 socket。
+        if UnixStream::connect(path).is_ok() {
+            return Ok(None);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // 再探一次：可能另一个 daemon 刚拿到锁并绑定好了 socket
+    if UnixStream::connect(path).is_ok() {
+        return Ok(None);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    // 返回锁文件句柄：调用方必须把它保留到 daemon 退出，否则 `flock` 会随 File
+    // 被释放，别的窗口再拉起 daemon 时会删掉正在用的 socket。
+    UnixListener::bind(path).map(|listener| Some((listener, lock)))
+}
+
+/// 拉起一个完全脱离当前窗口进程组/会话的独立 daemon 进程。
+///
+/// `setsid` 让 daemon 不随窗口退出（编辑器关窗口时会向窗口的进程组发信号），
+/// stdin/stdout/stderr 都重定向到 `/dev/null`，不占用窗口的 LSP 管道。
+pub fn spawn_detached_daemon() -> anyhow::Result<()> {
+    let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--daemon");
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    // SAFETY: `setsid` 是 async-signal-safe 的，在 fork 后 exec 前调用；
+    // 失败时返回错误，子进程不会执行。
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    // 由后台线程回收；daemon 正常会存活到窗口全部退出之后
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// 在 daemon 里为每条 socket 连接起接收线程，把消息汇入主循环。
