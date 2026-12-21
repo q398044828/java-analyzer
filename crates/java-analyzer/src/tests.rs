@@ -6946,3 +6946,159 @@ fn single_client_shutdown_still_rejects_later_requests() {
         .expect("服务器线程 panic")
         .expect("服务器以错误退出");
 }
+
+fn workspace_symbol_names(client: &mut Client, query: &str) -> Vec<String> {
+    client
+        .request_raw("workspace/symbol", json!({ "query": query }))
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|symbol| symbol["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn closing_last_window_of_project_unloads_its_files() {
+    let project_a = manual_project();
+    let project_b = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/app/UniqueBClass.java",
+            "package app;\n\npublic class UniqueBClass {\n}\n",
+        ),
+    ]);
+    let (mut primary, shared) = SharedDaemon::start(&project_a.root);
+    primary.open(&project_a.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut primary, &project_a);
+
+    let mut secondary = shared.connect(&project_b.root);
+    let mut loaded_b = false;
+    for _ in polling() {
+        if workspace_symbol_names(&mut primary, "UniqueBClass")
+            .iter()
+            .any(|name| name == "UniqueBClass")
+        {
+            loaded_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(loaded_b, "第二个工程没有导入完成");
+
+    // 最后一个引用 B 的窗口断开：B 的根卸载，剩余工程重新导入
+    secondary.shutdown();
+    let mut unloaded_b = false;
+    for _ in polling() {
+        if !workspace_symbol_names(&mut primary, "UniqueBClass")
+            .iter()
+            .any(|name| name == "UniqueBClass")
+        {
+            unloaded_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(unloaded_b, "关闭窗口后 B 的符号仍然存在，工程没有卸载");
+
+    let result = primary.request_raw(
+        "textDocument/definition",
+        main_greeter_definition_params(&project_a),
+    );
+    assert!(
+        result.as_array().is_some_and(|locations| !locations.is_empty()),
+        "卸载 B 后 A 的跳转: {result}"
+    );
+
+    primary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn closing_one_of_two_windows_sharing_root_keeps_project_loaded() {
+    let project = manual_project();
+    let (mut primary, shared) = SharedDaemon::start(&project.root);
+    primary.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut primary, &project);
+
+    let mut secondary = shared.connect(&project.root);
+    wait_until_loaded(&mut secondary, &project);
+    secondary.shutdown();
+
+    // A 仍被主窗口引用：不卸载，跳转和符号都还在
+    let result = primary.request_raw(
+        "textDocument/definition",
+        main_greeter_definition_params(&project),
+    );
+    assert!(
+        result.as_array().is_some_and(|locations| !locations.is_empty()),
+        "关闭共享同一根的窗口后 primary 的跳转: {result}"
+    );
+    assert!(workspace_symbol_names(&mut primary, "Greeter")
+        .iter()
+        .any(|name| name == "Greeter"));
+
+    primary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn did_change_workspace_folders_unloads_removed_root() {
+    let project_a = manual_project();
+    let project_b = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/app/UniqueBClass.java",
+            "package app;\n\npublic class UniqueBClass {\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(&project_a.root, json!({}));
+    client.open(&project_a.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project_a);
+
+    client.notify_raw(
+        lsp_types::notification::DidChangeWorkspaceFolders::METHOD,
+        json!({ "event": { "added": [{ "uri": project_b.url(""), "name": "b" }], "removed": [] } }),
+    );
+    let mut loaded_b = false;
+    for _ in polling() {
+        if workspace_symbol_names(&mut client, "UniqueBClass")
+            .iter()
+            .any(|name| name == "UniqueBClass")
+        {
+            loaded_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(loaded_b, "动态添加的根没有导入完成");
+
+    client.notify_raw(
+        lsp_types::notification::DidChangeWorkspaceFolders::METHOD,
+        json!({ "event": { "added": [], "removed": [{ "uri": project_b.url(""), "name": "b" }] } }),
+    );
+    let mut unloaded_b = false;
+    for _ in polling() {
+        if !workspace_symbol_names(&mut client, "UniqueBClass")
+            .iter()
+            .any(|name| name == "UniqueBClass")
+        {
+            unloaded_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(unloaded_b, "移除根后 B 的符号仍然存在");
+
+    let result = client.request_raw(
+        "textDocument/definition",
+        main_greeter_definition_params(&project_a),
+    );
+    assert!(
+        result.as_array().is_some_and(|locations| !locations.is_empty()),
+        "移除 B 根后 A 的跳转: {result}"
+    );
+    client.shutdown();
+}

@@ -201,6 +201,10 @@ pub struct GlobalState {
     signatures: Arc<RwLock<Signatures>>,
     /// 工作区根目录；可以有多个（多根工作区）
     roots: Vec<PathBuf>,
+    /// 每个客户端声明的根目录：某个根不再被任何客户端引用时卸载它对应的工程
+    client_roots: FxHashMap<ClientId, Vec<PathBuf>>,
+    /// 已经从工作区移除、等下一次工程导入完成后清掉的根
+    unload_roots: Vec<PathBuf>,
     project: Arc<ProjectGraph>,
     /// 导入得到的工程模型，不含 `library_snapshot` 里的外部库
     base_project: Arc<ProjectGraph>,
@@ -261,6 +265,8 @@ impl GlobalState {
         let (task_tx, task_rx) = unbounded();
         // 0 号客户端就是当前 stdio 连接本身
         clients.lock().unwrap().insert(ClientId(0), sender.clone());
+        let mut client_roots = FxHashMap::default();
+        client_roots.insert(ClientId(0), roots.clone());
         GlobalState {
             sender,
             clients,
@@ -276,6 +282,8 @@ impl GlobalState {
             semantic_tokens: Arc::default(),
             signatures: Arc::default(),
             roots,
+            client_roots,
+            unload_roots: Vec::new(),
             project: Arc::new(ProjectGraph::default()),
             base_project: Arc::new(ProjectGraph::default()),
             library_snapshot: library_snapshot::Snapshot::default(),
@@ -434,11 +442,64 @@ impl GlobalState {
         }
     }
 
-    /// 移除一个已断开的客户端及其会话状态。
+    /// 按所有客户端声明的根重算工作区根：返回是否有新增根、以及不再被引用的根。
+    fn sync_roots(&mut self) -> (bool, Vec<PathBuf>) {
+        let mut clients: Vec<ClientId> = self.client_roots.keys().copied().collect();
+        clients.sort();
+        let mut union: Vec<PathBuf> = Vec::new();
+        for client in clients {
+            for root in &self.client_roots[&client] {
+                if !union.contains(root) {
+                    union.push(root.clone());
+                }
+            }
+        }
+        let added = union.iter().any(|root| !self.roots.contains(root));
+        let removed: Vec<PathBuf> = self
+            .roots
+            .iter()
+            .filter(|root| !union.contains(root))
+            .cloned()
+            .collect();
+        self.roots.retain(|root| union.contains(root));
+        for root in union {
+            if !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
+        }
+        (added, removed)
+    }
+
+    /// 根被移除后先停掉旧监听器，等下一次工程导入完成再清理；免得旧监听器把已移除根下的文件又加回来。
+    fn queue_unload(&mut self, roots: Vec<PathBuf>) {
+        if roots.is_empty() {
+            return;
+        }
+        self.watcher = None;
+        for root in roots {
+            if !self.unload_roots.contains(&root) {
+                self.unload_roots.push(root);
+            }
+        }
+    }
+
+    /// 移除一个已断开的客户端及其会话状态；它声明的根不再被引用时触发卸载并重载剩余工程。
     fn remove_client(&mut self, client: ClientId) {
         self.clients.lock().unwrap().remove(&client);
         self.req_queues.remove(&client);
         self.shutting_down.remove(&client);
+        if self.client_roots.remove(&client).is_none() {
+            return;
+        }
+        let (_added, removed) = self.sync_roots();
+        if removed.is_empty() {
+            return;
+        }
+        self.queue_unload(removed);
+        // 没有客户端了：主循环马上退出，不用再导入
+        if !self.clients.lock().unwrap().is_empty() {
+            self.start_project_load();
+        }
     }
 
     /// 处理来自共享连接（第 1 个及以后）的消息。
@@ -475,14 +536,14 @@ impl GlobalState {
     fn on_secondary_initialize(&mut self, client: ClientId, request: Request) {
         let result = (|| -> anyhow::Result<serde_json::Value> {
             let params: lsp_types::InitializeParams = serde_json::from_value(request.params)?;
-            let mut added = false;
-            for root in workspace_roots(&params) {
-                if !self.roots.contains(&root) {
-                    self.roots.push(root);
-                    added = true;
-                }
+            self.client_roots
+                .insert(client, workspace_roots(&params));
+            let (added, removed) = self.sync_roots();
+            let changed = added || !removed.is_empty();
+            if !removed.is_empty() {
+                self.queue_unload(removed);
             }
-            if added {
+            if changed {
                 // 首次导入会把 begin 广播给所有窗口，导入完成时 end 也广播。
                 let was_loading = self.loading;
                 self.start_project_load();
@@ -1227,15 +1288,23 @@ impl GlobalState {
                     .iter()
                     .filter_map(|f| proto::url_to_path(&f.uri).ok())
                     .collect();
-                self.roots.retain(|root| !removed.contains(root));
+                let client = self.current_client;
+                let roots = self.client_roots.entry(client).or_default();
+                roots.retain(|root| !removed.contains(root));
                 for folder in &p.event.added {
                     if let Ok(path) = proto::url_to_path(&folder.uri) {
-                        if !self.roots.contains(&path) {
-                            self.roots.push(path);
+                        if !roots.contains(&path) {
+                            roots.push(path);
                         }
                     }
                 }
-                self.start_project_load();
+                let (added, removed_roots) = self.sync_roots();
+                if !removed_roots.is_empty() {
+                    self.queue_unload(removed_roots.clone());
+                }
+                if added || !removed_roots.is_empty() {
+                    self.start_project_load();
+                }
             }
             notif::DidChangeConfiguration::METHOD => {
                 let Some(p) = params::<notif::DidChangeConfiguration>(notification) else {
@@ -1866,6 +1935,50 @@ impl GlobalState {
         self.build_files = project.build_files;
         self.libraries.clear();
 
+        // 有根被关闭：清掉那些根下的文件和已算好的分析数据，再重建分析库，
+        // 让旧工程的语法树、类型和索引真正释放（只换 project 不会释放 salsa 里已经算过的数据）。
+        let removed_roots = std::mem::take(&mut self.unload_roots);
+        let reset = !removed_roots.is_empty();
+        if reset {
+            let pruned: Vec<(FileId, PathBuf)> = {
+                let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                vfs.iter()
+                    .filter(|(_, path)| {
+                        removed_roots.iter().any(|root| path.starts_with(root))
+                            && !self.roots.iter().any(|root| path.starts_with(root))
+                    })
+                    .map(|(id, path)| (id, path.to_path_buf()))
+                    .collect()
+            };
+            let pruned_ids: FxHashSet<FileId> = pruned.iter().map(|(id, _)| *id).collect();
+            let pruned_paths: FxHashSet<PathBuf> =
+                pruned.iter().map(|(_, path)| path.clone()).collect();
+            {
+                let mut vfs = self.vfs_mut();
+                for path in &pruned_paths {
+                    vfs.set_disk_contents(path, None);
+                    vfs.set_overlay(path, None);
+                }
+            }
+            for path in &pruned_paths {
+                if let Ok(url) = proto::path_to_url(path) {
+                    self.semantic_tokens.remove(&url);
+                }
+            }
+            self.open_files.retain(|id, _| !pruned_ids.contains(id));
+            self.pending_opens.retain(|id| !pruned_ids.contains(id));
+            self.signatures
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|id, _| !pruned_ids.contains(id));
+            self.pending_skeletons
+                .retain(|path| !pruned_paths.contains(path));
+            self.skeleton_done
+                .retain(|path| !pruned_paths.contains(path));
+            self.priming = false;
+            self.host = AnalysisHost::new();
+        }
+
         let kinds: Vec<(FileId, FileKind)> = {
             let mut vfs = self.vfs_mut();
             for file in files.into_iter().chain(configs) {
@@ -1876,7 +1989,35 @@ impl GlobalState {
                 .map(|(id, path)| (id, self.file_kind(path)))
                 .collect()
         };
-        let (files, opened, _, _) = self.take_file_changes();
+        let (files, opened, resources) = if reset {
+            // 分析库重建后保留的文件都要重新进库；打开的文件带上编辑器的当前内容
+            let (files, opened) = {
+                let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                let files = vfs
+                    .iter()
+                    .filter(|(_, path)| path.extension().is_some_and(|ext| ext == "java"))
+                    .map(|(id, path)| {
+                        let text = vfs.file_contents(id).cloned().unwrap_or_default();
+                        (
+                            id,
+                            Some(FileChange::at_path(
+                                &path.to_string_lossy(),
+                                text,
+                                self.file_kind(path),
+                            )),
+                        )
+                    })
+                    .collect();
+                let opened = self.open_files.keys().copied().collect();
+                (files, opened)
+            };
+            self.vfs_mut().take_changes();
+            self.pending_opens.clear();
+            (files, opened, Some(self.all_resources()))
+        } else {
+            let (files, opened, resources, _) = self.take_file_changes();
+            (files, opened, resources)
+        };
         let change = Change {
             files,
             opened,
@@ -1884,7 +2025,7 @@ impl GlobalState {
             project: Some(self.project.clone()),
             class_path: Some(self.class_path.clone()),
             // 模块编号可能变了：资源文件总是整体重建
-            resources: Some(self.all_resources()),
+            resources: Some(resources.unwrap_or_else(|| self.all_resources())),
         };
         self.host.apply_change(change);
         self.end_progress(LOAD_TOKEN, None);
